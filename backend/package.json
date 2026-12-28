@@ -1,3 +1,4 @@
+
 {
   "name": "vexora-backend",
   "private": true,
@@ -9,7 +10,7 @@
     "test": "vitest run --dir tests"
   },
   "devDependencies": {
-    "tsx": "file:...",
-    "vitest": "file:..."
+    "tsx": "^4.20.0",
+    "vitest": "^3.2.0"
   }
 }
