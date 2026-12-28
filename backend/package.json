@@ -7,5 +7,9 @@
     "dev": "API_ONLY=true tsx server.ts",
     "start": "node --import tsx server.ts",
     "test": "vitest run --dir tests"
+  },
+  "devDependencies": {
+    "tsx": "file:...",
+    "vitest": "file:..."
   }
 }
