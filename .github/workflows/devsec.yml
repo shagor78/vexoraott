@@ -1,0 +1,321 @@
+
+name: VEXORA OTT - DevSecOps CI/CD
+
+on:
+  push:
+    branches: [main]
+
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+
+  # ==================================
+  # 1. CODE QUALITY
+  # ==================================
+  quality:
+    name: Lint, Test and Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # Backend validation
+      - name: Backend install and test
+        working-directory: backend
+        env:
+          NODE_ENV: test
+        run: |
+          npm install --include=dev
+          npm run lint --if-present
+          npm run test --if-present
+          npm run build --if-present
+
+      # Frontend validation
+      - name: Frontend install and test
+        working-directory: frontend
+        run: |
+          npm install --include=dev
+          npm run lint --if-present
+          npm run test --if-present
+          npm run build
+
+
+  # ==================================
+  # 2. REPOSITORY SECURITY SCAN
+  # ==================================
+  trivy-repository:
+    name: Trivy Repository Security Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig,secret
+          severity: CRITICAL
+          exit-code: '1'
+          ignore-unfixed: false
+          format: table
+
+
+  # ==================================
+  # 3. BUILD, SCAN AND PUSH
+  # ==================================
+  image-build-scan-push:
+    name: Docker Build, Scan and Push
+
+    needs:
+      - quality
+      - trivy-repository
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+
+      # Build backend
+      - name: Build backend image
+        run: |
+          docker build \
+            -f backend/Dockerfile \
+            -t vexora-backend:ci \
+            .
+
+
+      # Build frontend
+      - name: Build frontend image
+        run: |
+          docker build \
+            -f frontend/Dockerfile \
+            -t vexora-frontend:ci \
+            .
+
+
+      # Scan backend
+      - name: Trivy backend image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: vexora-backend:ci
+          scanners: vuln
+          severity: CRITICAL
+          exit-code: '1'
+          format: table
+
+
+      # Scan frontend
+      - name: Trivy frontend image scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: vexora-frontend:ci
+          scanners: vuln
+          severity: CRITICAL
+          exit-code: '1'
+          format: table
+
+
+      # Docker Hub login
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+
+      # Push immutable images
+      - name: Tag and Push Docker Images
+        env:
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          COMMIT: ${{ github.sha }}
+
+        run: |
+          set -euo pipefail
+
+          test -n "$HUB_USER"
+
+          docker tag vexora-backend:ci \
+            "$HUB_USER/vexora-backend:$COMMIT"
+
+          docker tag vexora-frontend:ci \
+            "$HUB_USER/vexora-frontend:$COMMIT"
+
+          docker push "$HUB_USER/vexora-backend:$COMMIT"
+
+          docker push "$HUB_USER/vexora-frontend:$COMMIT"
+
+
+  # ==================================
+  # 4. DEPLOY TO AWS EC2
+  # ==================================
+  deploy:
+    name: Deploy VEXORA to EC2
+
+    needs:
+      - image-build-scan-push
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    environment: production
+
+    concurrency:
+      group: vexora-production
+      cancel-in-progress: false
+
+    steps:
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+
+      # SSH configuration
+      - name: Configure EC2 SSH
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          EC2_HOST_FINGERPRINT: ${{ vars.EC2_HOST_FINGERPRINT }}
+
+        run: |
+          set -euo pipefail
+
+          test -n "$EC2_HOST"
+          test -n "$EC2_USER"
+          test -n "$EC2_SSH_KEY"
+          test -n "$EC2_HOST_FINGERPRINT"
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/id_ec2
+
+          chmod 600 ~/.ssh/id_ec2
+
+          ssh-keyscan -T 15 -t ed25519 "$EC2_HOST" \
+            > ~/.ssh/known_hosts
+
+          test -s ~/.ssh/known_hosts
+
+          ACTUAL=$(ssh-keygen -lf ~/.ssh/known_hosts -E sha256 | awk '{print $2}')
+
+          test "$ACTUAL" = "$EC2_HOST_FINGERPRINT" || {
+            echo "EC2 SSH fingerprint mismatch"
+            exit 1
+          }
+
+          chmod 600 ~/.ssh/known_hosts
+
+
+      # Upload Compose file
+      - name: Upload Docker Compose
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_ec2 \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            'mkdir -p ~/vexoraott'
+
+          scp -i ~/.ssh/id_ec2 \
+            -o StrictHostKeyChecking=yes \
+            docker-compose.prod.yml \
+            "$EC2_USER@$EC2_HOST:~/vexoraott/docker-compose.prod.yml"
+
+
+      # Login Docker Hub from EC2
+      - name: EC2 Docker Hub Login
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+        run: |
+          set -euo pipefail
+
+          printf '%s\n' "$DOCKERHUB_TOKEN" | \
+          ssh -i ~/.ssh/id_ec2 \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            "docker login -u '$HUB_USER' --password-stdin"
+
+
+      # Pull latest commit images and deploy
+      - name: Pull Images and Deploy
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+          HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ github.sha }}
+
+        run: |
+          set -euo pipefail
+
+          ssh -i ~/.ssh/id_ec2 \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            "cd ~/vexoraott && \
+             DOCKERHUB_USERNAME='$HUB_USER' \
+             IMAGE_TAG='$IMAGE_TAG' \
+             docker compose -f docker-compose.prod.yml pull"
+
+          ssh -i ~/.ssh/id_ec2 \
+            -o StrictHostKeyChecking=yes \
+            "$EC2_USER@$EC2_HOST" \
+            "cd ~/vexoraott && \
+             DOCKERHUB_USERNAME='$HUB_USER' \
+             IMAGE_TAG='$IMAGE_TAG' \
+             docker compose -f docker-compose.prod.yml up -d --remove-orphans"
+
+
+      # Application health check
+      - name: Verify Deployment Health
+        env:
+          EC2_HOST: ${{ vars.EC2_HOST }}
+          EC2_USER: ${{ vars.EC2_USER }}
+
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 30); do
+
+            if ssh -i ~/.ssh/id_ec2 \
+              -o StrictHostKeyChecking=yes \
+              "$EC2_USER@$EC2_HOST" \
+              'curl --fail --silent --show-error \
+               --max-time 5 http://127.0.0.1/api/health'; then
+
+              echo "VEXORA deployment successful"
+              exit 0
+            fi
+
+            echo "Waiting for application... Attempt $attempt"
+            sleep 5
+
+          done
+
+          echo "Deployment health check failed"
+          exit 1

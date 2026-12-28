@@ -1,0 +1,100 @@
+services:
+
+  # =========================
+  # PostgreSQL Database
+  # =========================
+  db:
+    image: postgres:16-alpine
+    container_name: vexora-db
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+    networks:
+      - vexora-network
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+
+  # =========================
+  # Backend API
+  # =========================
+  backend:
+    image: ${DOCKERHUB_USERNAME}/vexora-backend:${IMAGE_TAG}
+    container_name: vexora-backend
+    restart: unless-stopped
+
+    environment:
+      NODE_ENV: production
+      PORT: 3002
+
+      SQL_HOST: db
+      SQL_PORT: 5432
+      SQL_USER: ${POSTGRES_USER}
+      SQL_PASSWORD: ${POSTGRES_PASSWORD}
+      SQL_DB_NAME: ${POSTGRES_DB}
+
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
+
+    volumes:
+      - backend_uploads:/app/backend/uploads
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+    expose:
+      - "3002"
+
+    networks:
+      - vexora-network
+
+
+  # =========================
+  # Frontend + Nginx
+  # =========================
+  frontend:
+    image: ${DOCKERHUB_USERNAME}/vexora-frontend:${IMAGE_TAG}
+    container_name: vexora-frontend
+    restart: unless-stopped
+
+    ports:
+      - "80:80"
+
+    depends_on:
+      - backend
+
+    networks:
+      - vexora-network
+
+
+# =========================
+# Persistent Volumes
+# =========================
+volumes:
+  postgres_data:
+    name: vexora_postgres_data
+
+  backend_uploads:
+    name: vexora_backend_uploads
+
+
+# =========================
+# Internal Network
+# =========================
+networks:
+  vexora-network:
+    name: vexora-network
+    driver: bridge
